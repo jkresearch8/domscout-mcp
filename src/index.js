@@ -13,8 +13,8 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 
 import { readFileSync } from 'node:fs';
-import { createClient, DEFAULT_BASE_URL } from './client.js';
-import { TOOLS, toContent, toErrorContent } from './tools.js';
+import { createClient, createDemoClient, DEFAULT_BASE_URL, KEY_REQUIRED_MESSAGE } from './client.js';
+import { KEYLESS_TOOLS, TOOLS, toContent, toErrorContent } from './tools.js';
 import { assertKnownKeywords, assertValidToolArguments } from './validate.js';
 
 // Reject unsupported schema keywords before advertising tools to a client.
@@ -52,13 +52,19 @@ function main() {
   // Listing tools needs no credential; configuration errors belong on tool calls.
   let client = null;
   let clientError = null;
-  try {
-    client = createClient();
-  } catch (error) {
-    clientError = error;
+  if (!process.env.DOMSCOUT_API_KEY) {
+    client = createDemoClient({ siteUrl: DOCS_BASE_URL });
     // stderr, never stdout: stdout is the JSON-RPC channel and any stray byte
     // on it corrupts the session for the client.
-    process.stderr.write(`${error.message}\n`);
+    process.stderr.write(`${KEY_REQUIRED_MESSAGE} Until then, ${[...KEYLESS_TOOLS].join(', ')} `
+      + 'run on a keyless demo limited to a few calls an hour.\n');
+  } else {
+    try {
+      client = createClient();
+    } catch (error) {
+      clientError = error;
+      process.stderr.write(`${error.message}\n`);
+    }
   }
 
   const server = new Server(
@@ -88,6 +94,10 @@ function main() {
       return { isError: true, content: [{ type: 'text', text: `Unknown tool: ${request.params.name}` }] };
     }
     try {
+      // First, because no change to the arguments can get past it.
+      if (client?.keyless && !KEYLESS_TOOLS.has(tool.name)) {
+        throw new Error(`${tool.name} needs an API key. ${KEY_REQUIRED_MESSAGE}`);
+      }
       // Against the tool's OWN declared schema, before the call costs anything.
       // Inside the try: an argument the model got wrong is a result it should
       // see and can act on, exactly like an upstream 400, not a transport fault.

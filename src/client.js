@@ -61,12 +61,20 @@ export function assertTargetUrlIsDialable(url) {
     );
   }
 }
+/**
+ * `headers`, when given, replaces the API key: a caller that authenticates
+ * another way, such as a hosted server acting for a signed-in user, passes the
+ * headers it sends instead.
+ *
+ * @param {{ apiKey?: string, headers?: Record<string, string> | null, baseUrl?: string, fetchImpl?: typeof fetch }} [options]
+ */
 export function createClient({
   apiKey = process.env.DOMSCOUT_API_KEY,
+  headers = null,
   baseUrl = process.env.DOMSCOUT_BASE_URL || DEFAULT_BASE_URL,
   fetchImpl = globalThis.fetch,
 } = {}) {
-  if (!apiKey) {
+  if (!apiKey && !headers) {
     throw new Error(
       'DOMSCOUT_API_KEY is not set. Create a key at https://www.domscout.io/dashboard/api-keys '
       + 'and pass it in the MCP server\'s env block.',
@@ -78,10 +86,10 @@ export function createClient({
   warnIfStageSuffix(root);
 
   async function request(method, routePath, body) {
-    // Every URL-bearing tool reaches the API through here — capture, scrape and
-    // crawl all carry the target as `body.url` — so this is the one place the
-    // check belongs rather than six.
+    // Every URL-bearing tool reaches the API through here, so this is the one
+    // place the check belongs rather than six. Crawl names its target `seedUrl`.
     if (body && typeof body.url === 'string') assertTargetUrlIsDialable(body.url);
+    if (body && typeof body.seedUrl === 'string') assertTargetUrlIsDialable(body.seedUrl);
 
     let response;
     try {
@@ -94,7 +102,7 @@ export function createClient({
         redirect: 'manual',
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         headers: {
-          'x-api-key': apiKey,
+          ...(headers || { 'x-api-key': apiKey }),
           ...(body ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
@@ -159,10 +167,152 @@ export function createClient({
     job: (jobId) => request('GET', `/job/${encodeURIComponent(jobId)}`),
     cancelJob: (jobId) => request('DELETE', `/job/${encodeURIComponent(jobId)}`),
     crawl: (body) => request('POST', '/crawl', body),
+    map: (body) => request('POST', '/map', body),
+    extractAi: (body) => request('POST', '/extract', body),
     crawlStatus: (jobId) => request('GET', `/crawl/${encodeURIComponent(jobId)}`),
     batch: (body) => request('POST', '/batch', body),
     batchStatus: (jobId) => request('GET', `/batch/${encodeURIComponent(jobId)}`),
     request,
+  };
+}
+
+/** The website, which serves the keyless demo and the sign-up page; the API host serves neither. */
+export const DEFAULT_SITE_URL = 'https://www.domscout.io';
+
+export const KEY_REQUIRED_MESSAGE = 'DOMSCOUT_API_KEY is not set. Create a free key at '
+  + 'https://www.domscout.io/dashboard/api-keys and pass it in the MCP server\'s env block.';
+
+/** Fields each keyless call may send; everything else needs a key. */
+const DEMO_FIELDS = {
+  capture: new Set(['url', 'format', 'quality', 'width', 'height', 'responseType']),
+  scrape: new Set(['url', 'renderJs']),
+};
+
+/**
+ * Keyless mode: Markdown, screenshots and the budget run on the website's
+ * anonymous demo, so a client installed from a directory works before its
+ * user has an account. The demo allows a few calls an hour per network and a
+ * short list of fields; anything outside that is refused here with the
+ * key-required message rather than sent.
+ */
+export function createDemoClient({ siteUrl = DEFAULT_SITE_URL, fetchImpl = globalThis.fetch } = {}) {
+  const site = String(siteUrl).replace(/\/+$/, '');
+  const endpoint = `${site}/api/playground/demo`;
+  const signUpUrl = `${site}/sign-up`;
+
+  const keyRequired = (what) => {
+    throw new DomscoutError(`${what} needs an API key. ${KEY_REQUIRED_MESSAGE}`, {
+      status: 403, code: 'API_KEY_REQUIRED', retriable: false,
+    });
+  };
+
+  async function call(method, body) {
+    let response;
+    try {
+      response = await fetchImpl(endpoint, {
+        method,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+    } catch (transportError) {
+      throw new DomscoutError(`Could not reach the domscout demo: ${transportError.message}`, { retriable: true });
+    }
+    let payload = null;
+    try { payload = JSON.parse(await response.text()); } catch { payload = null; }
+    if (response.status === 429) {
+      throw new DomscoutError(
+        `The keyless demo allows a few calls an hour from each network, and they are used up. ${KEY_REQUIRED_MESSAGE}`,
+        { status: 429, code: 'DEMO_LIMIT_REACHED', retriable: false },
+      );
+    }
+    if (!response.ok || !payload) {
+      throw new DomscoutError(payload?.error || `the domscout demo returned ${response.status}`, {
+        status: response.status, code: payload?.code || null, retriable: response.status >= 500,
+      });
+    }
+    return payload;
+  }
+
+  /** No credit headers on this path; the demo budget is reported instead. */
+  function demoUsage(payload) {
+    return {
+      creditCost: null,
+      creditsRemaining: null,
+      quotaRemaining: null,
+      requestId: null,
+      demo: {
+        remaining: payload?.remaining ?? null,
+        limit: payload?.limit ?? null,
+        freeMonthlyCredits: payload?.freeMonthlyCredits ?? null,
+        signUpUrl,
+      },
+    };
+  }
+
+  function refuseUnsupported(kind, body) {
+    const extra = Object.keys(body).filter((key) => body[key] !== undefined && !DEMO_FIELDS[kind].has(key));
+    if (extra.length > 0) keyRequired(extra.join(', '));
+    if (body.format === 'pdf') keyRequired('PDF output');
+  }
+
+  const unavailable = async () => keyRequired('This tool');
+
+  return {
+    keyless: true,
+    baseUrl: endpoint,
+    async capture(body) {
+      assertTargetUrlIsDialable(body.url);
+      refuseUnsupported('capture', body);
+      const { responseType: _json, ...rest } = body;
+      const payload = await call('POST', { ...rest, extractMarkdown: false });
+      return { data: payload, usage: demoUsage(payload), status: 200 };
+    },
+    async scrape(body) {
+      assertTargetUrlIsDialable(body.url);
+      refuseUnsupported('scrape', body);
+      if (body.renderJs === false) {
+        // The no-browser path already answers in the /scrape document shape.
+        const payload = await call('POST', { url: body.url, renderJs: false });
+        return { data: payload, usage: demoUsage(payload), status: 200 };
+      }
+      // A browser run answers in the /screenshot shape. The image is dropped,
+      // so ask for the smallest one the demo allows.
+      const payload = await call('POST', { url: body.url, extractMarkdown: true, format: 'webp', quality: 10 });
+      const meta = payload.markdownMeta || {};
+      return {
+        data: { url: meta.finalUrl || body.url, title: meta.title ?? null, markdown: payload.markdown ?? '', links: payload.links, metadata: meta },
+        usage: demoUsage(payload),
+        status: 200,
+      };
+    },
+    async credits() {
+      const payload = await call('GET');
+      return {
+        data: {
+          mode: 'keyless demo',
+          available: payload.available,
+          remainingThisHour: payload.remaining,
+          limitPerHour: payload.limit,
+          tools: ['domscout_extract_markdown', 'domscout_capture_screenshot (viewport PNG, JPEG or WebP)'],
+          freeAccountCreditsPerMonth: payload.freeMonthlyCredits ?? null,
+          signUpUrl,
+        },
+        usage: demoUsage(payload),
+        status: 200,
+      };
+    },
+    feedback: unavailable,
+    job: unavailable,
+    cancelJob: unavailable,
+    crawl: unavailable,
+    map: unavailable,
+    extractAi: unavailable,
+    crawlStatus: unavailable,
+    batch: unavailable,
+    batchStatus: unavailable,
+    request: unavailable,
   };
 }
 

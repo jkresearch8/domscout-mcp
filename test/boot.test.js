@@ -29,6 +29,8 @@ const EXPECTED_TOOLS = [
   'domscout_inspect_page',
   'domscout_automate_page',
   'domscout_crawl_site',
+  'domscout_map_site',
+  'domscout_extract_with_ai',
   'domscout_get_job',
   'domscout_cancel_job',
   'domscout_send_feedback',
@@ -309,7 +311,8 @@ test('the reading tool calls POST /scrape, not POST /screenshot', async () => {
   assert.equal(seen[0].method, 'POST');
   // The route supplies extractMarkdown and responseType itself; sending them
   // again from here would be a second place for those defaults to drift.
-  assert.deepEqual(seen[0].body, { url: 'https://example.com/docs' });
+  // "auto" lets the service answer from the served HTML when it reads well.
+  assert.deepEqual(seen[0].body, { url: 'https://example.com/docs', renderJs: 'auto' });
 });
 
 test('fast:true reaches the API as renderJs:false', async () => {
@@ -403,9 +406,25 @@ test('an empty document still returns a usable answer rather than an empty block
   });
 });
 
-test('booting without an API key still serves tools/list, and fails on the call', async () => {
-  // Clients can discover tools before an API key is configured.
-  const env = { ...process.env };
+test('booting without an API key serves tools/list, runs the keyless tools on the demo, and refuses the rest', async () => {
+  // Clients can discover tools before an API key is configured, and the
+  // read-only tools work on the website's keyless demo. A stub stands in for
+  // the website, so this never reaches the real demo.
+  const demoCalls = [];
+  const site = await startStubApi((req, res, body) => {
+    demoCalls.push({ method: req.method, url: req.url, body: body ? JSON.parse(body) : null });
+    if (req.url !== '/api/playground/demo') return respondJson(res, 404, { error: 'not found' });
+    if (req.method === 'GET') return respondJson(res, 200, { available: true, limit: 3, remaining: 3, freeMonthlyCredits: 1000 });
+    return respondJson(res, 200, {
+      markdown: '# Example Domain',
+      markdownMeta: { title: 'Example Domain', finalUrl: 'https://example.com/', wordCount: 3 },
+      screenshotBase64: PNG_1PX,
+      remaining: 2,
+      limit: 3,
+      freeMonthlyCredits: 1000,
+    });
+  });
+  const env = { ...process.env, DOMSCOUT_DOCS_BASE_URL: site.url };
   delete env.DOMSCOUT_API_KEY;
 
   const child = spawn(process.execPath, [ENTRY], { env, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -423,33 +442,51 @@ test('booting without an API key still serves tools/list, and fails on the call'
   });
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'domscout_check_credits', arguments: {} } });
   send({
-    jsonrpc: '2.0',
-    id: 3,
-    method: 'tools/call',
-    params: { name: 'domscout_check_credits', arguments: {} },
+    jsonrpc: '2.0', id: 4, method: 'tools/call',
+    params: { name: 'domscout_extract_markdown', arguments: { url: 'https://example.com' } },
+  });
+  send({
+    jsonrpc: '2.0', id: 5, method: 'tools/call',
+    params: { name: 'domscout_extract_data', arguments: { url: 'https://example.com', fields: { title: { selector: 'h1', type: 'text' } } } },
   });
 
-  const replies = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`timed out; stdout so far: ${stdout}`)), 15_000);
-    child.stdout.on('data', () => {
-      const parsed = stdout.split('\n').filter(Boolean).map((line) => JSON.parse(line));
-      if (parsed.some((m) => m.id === 3)) {
-        clearTimeout(timer);
-        resolve(parsed);
-      }
+  let replies;
+  try {
+    replies = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out; stdout so far: ${stdout}`)), 15_000);
+      child.stdout.on('data', () => {
+        const parsed = stdout.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+        if ([3, 4, 5].every((id) => parsed.some((m) => m.id === id))) {
+          clearTimeout(timer);
+          resolve(parsed);
+        }
+      });
     });
-  });
-  child.kill();
+  } finally {
+    child.kill();
+    await site.close();
+  }
+  const text = (id) => replies.find((m) => m.id === id).result.content.map((c) => c.text).join(' ');
 
   const listed = replies.find((m) => m.id === 2);
   assert.ok(listed.result.tools.length > 0, 'tools must be enumerable without a credential');
 
-  const called = replies.find((m) => m.id === 3);
-  assert.ok(called.result.isError, 'calling a tool without a key must be an error result');
-  const text = called.result.content.map((c) => c.text).join(' ');
-  assert.match(text, /DOMSCOUT_API_KEY is not set/);
-  assert.match(text, /dashboard\/api-keys/, 'the message must say where to get a key');
+  assert.ok(!replies.find((m) => m.id === 3).result.isError);
+  assert.match(text(3), /keyless demo/);
+
+  assert.ok(!replies.find((m) => m.id === 4).result.isError);
+  assert.match(text(4), /# Example Domain/);
+  assert.match(text(4), /2 free call\(s\) left this hour\. Create a free API key for 1,000 credits a month: http:\/\/127\.0\.0\.1:\d+\/sign-up/);
+  assert.deepEqual(demoCalls.find((call) => call.method === 'POST').body,
+    { url: 'https://example.com', extractMarkdown: true, format: 'webp', quality: 10 });
+
+  const refused = replies.find((m) => m.id === 5);
+  assert.ok(refused.result.isError, 'a tool the demo cannot run must be an error result');
+  assert.match(text(5), /domscout_extract_data needs an API key/);
+  assert.match(text(5), /dashboard\/api-keys/, 'the message must say where to get a key');
+  assert.equal(demoCalls.filter((call) => call.method === 'POST').length, 1, 'the refused tool sent nothing');
 
   // stdout IS the JSON-RPC channel, so the diagnostic belongs on stderr and
   // every stdout line must parse as a message.

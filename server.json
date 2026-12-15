@@ -3,7 +3,7 @@
   "name": "io.github.jkresearch8/domscout",
   "title": "domscout",
   "description": "domscout browser API as MCP tools: screenshots, Markdown, structured data, page automation, crawls.",
-  "version": "1.0.8",
+  "version": "1.0.12",
   "websiteUrl": "https://www.domscout.io/docs/mcp",
   "repository": {
     "url": "https://github.com/jkresearch8/domscout-mcp",
@@ -14,7 +14,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@domscout/mcp",
-      "version": "1.0.8",
+      "version": "1.0.12",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -22,7 +22,7 @@
       "environmentVariables": [
         {
           "name": "DOMSCOUT_API_KEY",
-          "description": "A domscout API key from https://www.domscout.io/dashboard/api-keys. Every tool call is billed to the account that owns it.",
+          "description": "A domscout API key from https://www.domscout.io/dashboard/api-keys. Every tool call is billed to the account that owns it. Without one, Markdown, screenshot and credit tools run on a keyless demo limited to a few calls an hour.",
           "isRequired": false,
           "isSecret": true
         },
@@ -34,11 +34,17 @@
         },
         {
           "name": "DOMSCOUT_DOCS_BASE_URL",
-          "description": "Override the host the documentation resources are read from. It cannot be derived from DOMSCOUT_BASE_URL, because the API host serves no llms-full.txt.",
+          "description": "Override the website the documentation resources and the keyless demo are read from. It cannot be derived from DOMSCOUT_BASE_URL, because the API host serves neither.",
           "isRequired": false,
           "isSecret": false
         }
       ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://www.domscout.io/mcp"
     }
   ]
 }

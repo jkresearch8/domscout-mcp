@@ -39,6 +39,15 @@ const WAIT_PROPS = {
   delay: { type: 'integer', minimum: 0, maximum: 5000, default: 0, description: 'Extra milliseconds to wait after load.' },
 };
 
+/** The tools that work without DOMSCOUT_API_KEY, on the website's keyless demo. */
+export const KEYLESS_TOOLS = new Set([
+  'domscout_check_credits',
+  'domscout_extract_markdown',
+  'domscout_capture_screenshot',
+]);
+
+const KEYLESS_NOTE = ' Without DOMSCOUT_API_KEY it runs on a keyless demo limited to a few calls an hour.';
+
 /**
  * Tool definitions. `build` turns validated arguments into an API call and a
  * result; it never talks to the network itself, which is what makes this file
@@ -69,10 +78,11 @@ export const TOOLS = [
       + 'content-quality flag. This is the right tool for reading a page — it is the cheapest option '
       + 'and returns text rather than an image. Use domscout_capture_screenshot only when you actually '
       + 'need to SEE the page. '
-      + 'Set fast:true for static pages (documentation, blogs, news, changelogs): same price, same '
-      + 'result shape, roughly an order of magnitude faster, but it does not run JavaScript. Check '
-      + 'meta.renderJs and meta.contentQuality in the result and retry without fast:true if the page '
-      + 'came back thin.',
+      + 'By default the served HTML is read first and the browser runs only when that comes back '
+      + 'thin, so static pages (documentation, blogs, news, changelogs) answer quickly and '
+      + 'client-rendered ones still get JavaScript. meta.renderJs says which one answered. '
+      + 'Set fast:true to never start a browser, or fast:false to always start one. Same price '
+      + `either way.${KEYLESS_NOTE}`,
     inputSchema: {
       type: 'object',
       required: ['url'],
@@ -82,11 +92,11 @@ export const TOOLS = [
         ...WAIT_PROPS,
         fast: {
           type: 'boolean',
-          default: false,
           description:
-            'Skip the browser and read the served HTML directly. Much faster and the same price, but '
-            + 'JavaScript does not run, so a client-rendered page may come back empty. Cannot be '
-            + 'combined with waitForSelector or delay, which need a live page.',
+            'Leave unset to let the service choose. true: read only the served HTML, never a browser; '
+            + 'a client-rendered page may come back empty, and it cannot be combined with '
+            + 'waitForSelector, delay or lazyScroll, which need a live page. false: always run the '
+            + 'browser.',
         },
         lazyScroll: {
           type: 'boolean',
@@ -113,9 +123,14 @@ export const TOOLS = [
         }
       }
 
+      // Unset `fast` lets the service read the served HTML first. Options that
+      // need a live page already mean a browser, so they are sent as they are.
+      const needsLivePage = ['waitForSelector', 'delay', 'lazyScroll']
+        .some((key) => args[key] !== undefined && args[key] !== false && args[key] !== 0);
+      const renderJs = args.fast === true ? false : args.fast === undefined && !needsLivePage ? 'auto' : undefined;
       const { data, usage } = await client.scrape({
         url: args.url,
-        ...(args.fast === true ? { renderJs: false } : {}),
+        ...(renderJs !== undefined ? { renderJs } : {}),
         ...pick(args, ['waitForSelector', 'delay', 'lazyScroll']),
       });
       if (data?.status === 'accepted') return { json: asyncNotice(data), usage };
@@ -142,15 +157,15 @@ export const TOOLS = [
     description:
       `Costs ${COSTS.base} credit for a viewport PNG/JPEG/WebP; +1 for fullPage, +1 for PDF. Returns `
       + 'the image itself. Use this when you need to see layout, styling, or a visual state — for '
-      + 'reading text, domscout_extract_markdown is cheaper and more useful.',
+      + `reading text, domscout_extract_markdown is cheaper and more useful.${KEYLESS_NOTE}`,
     inputSchema: {
       type: 'object',
       required: ['url'],
       additionalProperties: false,
       properties: {
         url: URL_PROP,
-        format: { type: 'string', enum: ['png', 'jpeg', 'webp', 'pdf'], default: 'png', description: 'PDF requires a Pro plan or above.' },
-        fullPage: { type: 'boolean', default: false, description: 'Capture the whole scrollable page. Requires Pro or above. Adds 1 credit.' },
+        format: { type: 'string', enum: ['png', 'jpeg', 'webp', 'pdf'], default: 'png', description: 'PDF adds 1 credit and needs an API key.' },
+        fullPage: { type: 'boolean', default: false, description: 'Capture the whole scrollable page. Adds 1 credit and needs an API key.' },
         selector: { type: 'string', maxLength: 2000, description: 'Capture only this element.' },
         hideSelectors: { type: 'array', maxItems: 50, items: { type: 'string' }, description: 'Elements to hide before capturing, e.g. cookie banners.' },
         quality: { type: 'integer', minimum: 1, maximum: 100, default: 80, description: 'JPEG/WebP quality.' },
@@ -226,6 +241,37 @@ export const TOOLS = [
   },
 
   {
+    name: 'domscout_extract_with_ai',
+    title: 'Extract structured data from a page with a prompt and a JSON Schema',
+    description:
+      `Costs ${COSTS.base + 3} credits. Reads the page and has a language model fill in a JSON Schema you `
+      + 'supply, guided by a prompt; the result is validated against the schema before it is returned. '
+      + 'Use it when the fields have no stable CSS selectors; use domscout_extract_data when they do, '
+      + 'which is cheaper and deterministic. The page is fetched without running JavaScript. '
+      + 'Requires Pro or above.',
+    inputSchema: {
+      type: 'object',
+      required: ['url', 'prompt', 'schema'],
+      additionalProperties: false,
+      properties: {
+        url: URL_PROP,
+        prompt: { type: 'string', minLength: 1, maxLength: 4000, description: 'What to extract, in plain words.' },
+        schema: {
+          type: 'object',
+          maxProperties: 100,
+          description:
+            'A JSON Schema for the result. Supported keywords: type, enum, const, properties, required, '
+            + 'additionalProperties, items, minItems, maxItems, minLength, maxLength, pattern, minimum, maximum, anyOf, oneOf.',
+        },
+      },
+    },
+    async run(client, args) {
+      const { data, usage } = await client.extractAi(pick(args, ['url', 'prompt', 'schema']));
+      return { json: data, usage };
+    },
+  },
+
+  {
     name: 'domscout_inspect_page',
     title: 'Get the interactive structure of a page',
     description:
@@ -292,12 +338,12 @@ export const TOOLS = [
               },
               selector: { type: 'string', maxLength: 2000, description: 'CSS selector to act on.' },
               text: { type: 'string', maxLength: 2000, description: 'Text to type, or to wait for.' },
-              value: { type: 'string', description: 'Value for select.' },
-              key: { type: 'string', description: 'Key name for pressKey, e.g. "Enter".' },
-              url: { type: 'string', description: 'Destination for navigate.' },
+              value: { type: 'string', maxLength: 2000, description: 'Value for select.' },
+              key: { type: 'string', maxLength: 128, description: 'Key name for pressKey, e.g. "Enter".' },
+              url: { type: 'string', maxLength: 4096, description: 'Destination for navigate.' },
               amount: { type: 'number', minimum: -5000, maximum: 5000, description: 'Pixels for scroll.' },
               time: { type: 'integer', minimum: 0, maximum: 5000, description: 'Milliseconds for wait.' },
-              expected: { type: 'string', description: 'For assert: exists, visible, checked, enabled, text:VALUE, equals:VALUE.' },
+              expected: { type: 'string', maxLength: 2048, description: 'For assert: exists, visible, checked, enabled, text:VALUE, equals:VALUE.' },
               continueOnError: { type: 'boolean', default: false },
             },
           },
@@ -363,6 +409,34 @@ export const TOOLS = [
   },
 
   {
+    name: 'domscout_map_site',
+    title: "List a site's page URLs",
+    description:
+      `Costs ${COSTS.base + 1} credits. Returns a site's URLs from its sitemaps and from following links, `
+      + 'each marked with where it was found, without capturing any page. Use it to choose what to crawl '
+      + 'or extract. Respects robots.txt; reads at most 100 pages to depth 3 and returns up to 500 URLs.',
+    inputSchema: {
+      type: 'object',
+      required: ['url'],
+      additionalProperties: false,
+      properties: {
+        url: URL_PROP,
+        maxPages: { type: 'integer', minimum: 1, maximum: 100, default: 50, description: 'Pages to read while following links.' },
+        maxDepth: { type: 'integer', minimum: 0, maximum: 3, default: 2, description: 'Link depth to follow from the URL.' },
+        maxUrls: { type: 'integer', minimum: 1, maximum: 500, default: 500, description: 'Most URLs to return.' },
+        includeSitemap: { type: 'boolean', default: true, description: 'Read the sitemaps the site declares.' },
+        discoverLinks: { type: 'boolean', default: true, description: 'Follow links from the URL.' },
+        includePaths: { type: 'array', maxItems: 50, items: { type: 'string', maxLength: 2048 }, description: 'Only return URLs under these path prefixes, each starting with /.' },
+        excludePaths: { type: 'array', maxItems: 50, items: { type: 'string', maxLength: 2048 }, description: 'Leave out URLs under these path prefixes, each starting with /.' },
+      },
+    },
+    async run(client, args) {
+      const { data, usage } = await client.map(pick(args, ['url', 'maxPages', 'maxDepth', 'maxUrls', 'includeSitemap', 'discoverLinks', 'includePaths', 'excludePaths']));
+      return { json: data, usage };
+    },
+  },
+
+  {
     name: 'domscout_get_job',
     title: 'Check a durable job, batch, or crawl',
     description:
@@ -400,7 +474,7 @@ export const TOOLS = [
       // minLength, because this one builds a DELETE path.
       //
       // `required: ['jobId']` is satisfied by the empty string, and the empty
-      // string concatenated into `/jobs/${jobId}` addresses the collection, not
+      // string concatenated into `/job/${jobId}` addresses the collection, not
       // a member. A cancel that names no job must be refused here rather than
       // sent.
       properties: { jobId: { type: 'string', minLength: 1 } },
@@ -415,7 +489,7 @@ export const TOOLS = [
     name: 'domscout_send_feedback',
     title: 'Tell the domscout team about a problem or a gap',
     description:
-      `${COSTS.free} — and it will never be charged, by design. Use this whenever something about this `
+      `${COSTS.free} Feedback will never be charged, by design. Use this whenever something about this `
       + 'API got in your way: an error you could not act on, a parameter that did not behave as '
       + 'documented, a capability you needed and could not find, or a result that was wrong. Include '
       + 'the requestId from a failed call and the team sees exactly what happened on their side. '
@@ -558,6 +632,17 @@ export function toContent(result) {
   for (const item of result.images || []) blocks.push({ type: 'image', data: item.data, mimeType: item.mimeType });
   if (result.json !== undefined && result.json !== null) {
     blocks.push({ type: 'text', text: JSON.stringify(result.json, null, 2) });
+  }
+  const demo = result.usage?.demo;
+  if (demo) {
+    const left = Number.isFinite(demo.remaining) ? `${demo.remaining} free call(s) left this hour` : 'Free calls are limited';
+    const allowance = Number.isFinite(demo.freeMonthlyCredits)
+      ? `${demo.freeMonthlyCredits.toLocaleString('en-US')} credits a month`
+      : 'a monthly credit allowance';
+    blocks.push({
+      type: 'text',
+      text: `[domscout keyless demo: ${left}. Create a free API key for ${allowance}: ${demo.signUpUrl}]`,
+    });
   }
   if (result.usage && Number.isFinite(result.usage.creditCost)) {
     const { creditCost, creditsRemaining, quotaRemaining } = result.usage;
